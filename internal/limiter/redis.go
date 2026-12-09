@@ -19,7 +19,17 @@ var tokenBucketSrc string
 //go:embed scripts/sliding_window.lua
 var slidingWindowSrc string
 
-// parse converts the script's {allowed, remaining, retry_ms} reply.
+// Clock returns Unix time in milliseconds. A nil Clock means "use Redis TIME",
+// which is what production uses. Tests inject a virtual clock for determinism.
+type Clock func() int64
+
+func (c Clock) ms() int64 {
+	if c == nil {
+		return 0
+	}
+	return c()
+}
+
 func parse(res []interface{}) Decision {
 	return Decision{
 		Allowed:    res[0].(int64) == 1,
@@ -28,8 +38,9 @@ func parse(res []interface{}) Decision {
 	}
 }
 
-// ---- Fixed window ----
+// Fixed window
 type RedisFixedWindow struct {
+	Clock  Clock
 	client *redis.Client
 	script *redis.Script
 	limit  int64
@@ -37,20 +48,21 @@ type RedisFixedWindow struct {
 }
 
 func NewRedisFixedWindow(c *redis.Client, limit int64, w time.Duration) *RedisFixedWindow {
-	return &RedisFixedWindow{c, redis.NewScript(fixedWindowSrc), limit, w}
+	return &RedisFixedWindow{client: c, script: redis.NewScript(fixedWindowSrc), limit: limit, window: w}
 }
 
 func (r *RedisFixedWindow) Allow(ctx context.Context, key string) (Decision, error) {
 	res, err := r.script.Run(ctx, r.client, []string{"fw:" + key},
-		r.limit, r.window.Milliseconds()).Slice()
+		r.limit, r.window.Milliseconds(), r.Clock.ms()).Slice()
 	if err != nil {
 		return Decision{}, err
 	}
 	return parse(res), nil
 }
 
-// ---- Token bucket ----
+// Token bucket
 type RedisTokenBucket struct {
+	Clock        Clock
 	client       *redis.Client
 	script       *redis.Script
 	capacity     int64
@@ -58,20 +70,21 @@ type RedisTokenBucket struct {
 }
 
 func NewRedisTokenBucket(c *redis.Client, capacity int64, refillPerSec float64) *RedisTokenBucket {
-	return &RedisTokenBucket{c, redis.NewScript(tokenBucketSrc), capacity, refillPerSec}
+	return &RedisTokenBucket{client: c, script: redis.NewScript(tokenBucketSrc), capacity: capacity, refillPerSec: refillPerSec}
 }
 
 func (r *RedisTokenBucket) Allow(ctx context.Context, key string) (Decision, error) {
 	res, err := r.script.Run(ctx, r.client, []string{"tb:" + key},
-		r.capacity, r.refillPerSec).Slice()
+		r.capacity, r.refillPerSec, r.Clock.ms()).Slice()
 	if err != nil {
 		return Decision{}, err
 	}
 	return parse(res), nil
 }
 
-// ---- Sliding window log ----
+// Sliding window log
 type RedisSlidingWindow struct {
+	Clock  Clock
 	client *redis.Client
 	script *redis.Script
 	limit  int64
@@ -79,14 +92,13 @@ type RedisSlidingWindow struct {
 }
 
 func NewRedisSlidingWindow(c *redis.Client, limit int64, w time.Duration) *RedisSlidingWindow {
-	return &RedisSlidingWindow{c, redis.NewScript(slidingWindowSrc), limit, w}
+	return &RedisSlidingWindow{client: c, script: redis.NewScript(slidingWindowSrc), limit: limit, window: w}
 }
 
 func (r *RedisSlidingWindow) Allow(ctx context.Context, key string) (Decision, error) {
-	// Each request needs a unique sorted-set member.
 	member := fmt.Sprintf("%d-%d", time.Now().UnixNano(), rand.Int63())
 	res, err := r.script.Run(ctx, r.client, []string{"sw:" + key},
-		r.limit, r.window.Milliseconds(), member).Slice()
+		r.limit, r.window.Milliseconds(), member, r.Clock.ms()).Slice()
 	if err != nil {
 		return Decision{}, err
 	}

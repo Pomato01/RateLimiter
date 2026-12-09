@@ -1,9 +1,12 @@
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
 local refill_per_sec = tonumber(ARGV[2])
+local now_ms = tonumber(ARGV[3])
 
-local t = redis.call('TIME')
-local now_ms = t[1] * 1000 + math.floor(t[2] / 1000)
+if now_ms == 0 then
+  local t = redis.call('TIME')
+  now_ms = t[1] * 1000 + math.floor(t[2] / 1000)
+end
 
 local data = redis.call('HMGET', key, 'tokens', 'ts')
 local tokens = tonumber(data[1])
