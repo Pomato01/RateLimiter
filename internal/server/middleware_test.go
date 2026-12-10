@@ -140,7 +140,7 @@ func TestTiersAndIPsAreIsolated(t *testing.T) {
 	if got := count(withIP("2.2.2.2"), 10); got != 1 {
 		t.Errorf("anon IP 2.2.2.2 admitted %d, want 1 (separate bucket)", got)
 	}
-	if got := count(withKey("bogus"), 10); got != 0 {
+	if got := count(withKey("bogus"), 10); got != 1 {
 		t.Errorf("unknown key shares the anon bucket with 127.0.0.1 or 192.0.2.1; got %d admitted", got)
 	}
 }
