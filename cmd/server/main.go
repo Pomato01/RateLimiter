@@ -36,7 +36,7 @@ func envInt(k string, def int64) int64 {
 func main() {
 	listen := env("LISTEN_ADDR", ":8080")
 	algo := env("ALGO", "sliding") // fixed | sliding | token
-	window := time.Minute
+	window := time.Duration(envInt("WINDOW_SEC", 60)) * time.Second
 
 	mode := server.FailOpen
 	if strings.EqualFold(env("FAIL_MODE", "open"), "closed") {
@@ -45,11 +45,11 @@ func main() {
 
 	client := redis.NewClient(&redis.Options{
 		Addr:         env("REDIS_ADDR", "localhost:6379"),
-		PoolSize:     100,
+		PoolSize:     int(envInt("POOL_SIZE", 100)),
 		DialTimeout:  200 * time.Millisecond,
 		ReadTimeout:  100 * time.Millisecond,
 		WriteTimeout: 100 * time.Millisecond,
-		MaxRetries:   -1, // no hidden retries: the fail mode decides what happens
+		MaxRetries:   -1, // no hidden retries
 	})
 	defer client.Close()
 
@@ -80,10 +80,22 @@ func main() {
 	}
 	anon := server.Policy{Name: "anon", Limiter: mk(anonLimit), Limit: anonLimit}
 	apiKeys := map[string]string{"free-key-1": "free", "pro-key-1": "pro"} // demo keys
+	resolve := server.NewResolver(apiKeys, tiers, anon)
+
+	if benchLimit := envInt("BENCH_LIMIT", 0); benchLimit > 0 {
+		bench := server.Policy{Name: "bench", Limiter: mk(benchLimit), Limit: benchLimit}
+		base := resolve
+		resolve = func(r *http.Request) (string, server.Policy) {
+			if k := r.Header.Get("X-Bench-Key"); k != "" {
+				return k, bench
+			}
+			return base(r)
+		}
+	}
 
 	metrics := &server.Metrics{}
 	limit := server.RateLimit(server.Options{
-		Resolve:  server.NewResolver(apiKeys, tiers, anon),
+		Resolve:  resolve,
 		FailMode: mode,
 		Timeout:  100 * time.Millisecond,
 		Metrics:  metrics,
