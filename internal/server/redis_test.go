@@ -86,7 +86,8 @@ func deadRedis() *redis.Client {
 	// Nothing listens on port 1, so every call fails fast.
 	return redis.NewClient(&redis.Options{
 		Addr: "127.0.0.1:1", DialTimeout: 100 * time.Millisecond,
-		ReadTimeout: 100 * time.Millisecond, MaxRetries: -1,
+		ReadTimeout: 100 * time.Millisecond, MaxRetries: -1, DialerRetries: 1,
+		DialerRetryTimeout: time.Millisecond,
 	})
 }
 
