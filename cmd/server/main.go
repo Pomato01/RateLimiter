@@ -2,29 +2,118 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Pomato01/ratelimiter/internal/limiter"
+	"github.com/Pomato01/ratelimiter/internal/server"
 	"github.com/redis/go-redis/v9"
 )
 
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(k string, def int64) int64 {
+	if v := os.Getenv(k); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
 func main() {
-	ctx := context.Background()
-	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-	if err := client.Ping(ctx).Err(); err != nil {
-		panic(err)
+	listen := env("LISTEN_ADDR", ":8080")
+	algo := env("ALGO", "sliding") // fixed | sliding | token
+	window := time.Minute
+
+	mode := server.FailOpen
+	if strings.EqualFold(env("FAIL_MODE", "open"), "closed") {
+		mode = server.FailClosed
 	}
 
-	l := limiter.NewRedisFixedWindow(client, 10, 10*time.Second)
-	// Swap in NewRedisTokenBucket(client, 10, 1) or NewRedisSlidingWindow(client, 10, 10*time.Second)
+	client := redis.NewClient(&redis.Options{
+		Addr:         env("REDIS_ADDR", "localhost:6379"),
+		PoolSize:     100,
+		DialTimeout:  200 * time.Millisecond,
+		ReadTimeout:  100 * time.Millisecond,
+		WriteTimeout: 100 * time.Millisecond,
+		MaxRetries:   -1, // no hidden retries: the fail mode decides what happens
+	})
+	defer client.Close()
 
-	for i := 1; i <= 20; i++ {
-		d, err := l.Allow(ctx, "user1")
-		if err != nil {
-			panic(err)
+	if err := client.Ping(context.Background()).Err(); err != nil {
+		log.Printf("WARNING: redis unreachable at startup (%v); fail mode = %s", err, env("FAIL_MODE", "open"))
+	}
+
+	mk := func(limit int64) limiter.Limiter {
+		switch algo {
+		case "fixed":
+			return limiter.NewRedisFixedWindow(client, limit, window)
+		case "sliding":
+			return limiter.NewRedisSlidingWindow(client, limit, window)
+		case "token":
+			return limiter.NewRedisTokenBucket(client, limit, float64(limit)/window.Seconds())
 		}
-		fmt.Printf("req %2d: allowed=%v remaining=%d retryAfter=%v\n",
-			i, d.Allowed, d.Remaining, d.RetryAfter)
+		log.Fatalf("unknown ALGO %q (use fixed, sliding, or token)", algo)
+		return nil
+	}
+
+	anonLimit := envInt("ANON_LIMIT", 20)
+	freeLimit := envInt("FREE_LIMIT", 100)
+	proLimit := envInt("PRO_LIMIT", 1000)
+
+	tiers := map[string]server.Policy{
+		"free": {Name: "free", Limiter: mk(freeLimit), Limit: freeLimit},
+		"pro":  {Name: "pro", Limiter: mk(proLimit), Limit: proLimit},
+	}
+	anon := server.Policy{Name: "anon", Limiter: mk(anonLimit), Limit: anonLimit}
+	apiKeys := map[string]string{"free-key-1": "free", "pro-key-1": "pro"} // demo keys
+
+	metrics := &server.Metrics{}
+	limit := server.RateLimit(server.Options{
+		Resolve:  server.NewResolver(apiKeys, tiers, anon),
+		FailMode: mode,
+		Timeout:  100 * time.Millisecond,
+		Metrics:  metrics,
+	})
+
+	api := http.NewServeMux()
+	api.HandleFunc("/api/hello", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": "hello"})
+	})
+
+	mux := http.NewServeMux()
+	mux.Handle("/api/", limit(api)) // rate limited
+	mux.Handle("/metrics", metrics.Handler())
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+
+	srv := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sc)
+	}()
+
+	log.Printf("listening on %s algo=%s fail=%s limits anon=%d free=%d pro=%d",
+		listen, algo, env("FAIL_MODE", "open"), anonLimit, freeLimit, proLimit)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
 	}
 }
